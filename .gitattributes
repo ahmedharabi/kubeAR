@@ -1,0 +1,13 @@
+# Normalise line endings for text; keep Unity YAML assets mergeable.
+* text=auto
+*.cs text diff=csharp
+*.ps1 text eol=crlf
+*.unity text merge=unityyamlmerge
+*.prefab text merge=unityyamlmerge
+*.asset text merge=unityyamlmerge
+*.mat text merge=unityyamlmerge
+*.meta text
+*.png binary
+*.ttf binary
+*.otf binary
+*.wav binary
