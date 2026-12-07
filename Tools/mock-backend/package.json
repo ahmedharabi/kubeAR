@@ -1,0 +1,10 @@
+{
+  "name": "k8s-ar-mock-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dependency-free mock of GET /api/cluster for testing K8s AR Explorer without a cluster",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
