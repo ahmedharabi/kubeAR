@@ -1,0 +1,19 @@
+{
+    "name": "K8sAR.Editor",
+    "rootNamespace": "K8sAR.EditorTools",
+    "references": [
+        "K8sAR",
+        "Unity.TextMeshPro"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
