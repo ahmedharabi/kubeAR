@@ -1,0 +1,24 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 0428567e29e3fd246963a6762ba16b8d, type: 3}
+  m_Name: VisualTheme
+  m_EditorClassIdentifier: K8sAR::K8sAR.Visualization.VisualTheme
+  nodeBody: {fileID: 2100000, guid: ac69032c959fddd4aa5e1d02d092a2cc, type: 2}
+  nodeUnit: {fileID: 2100000, guid: 6e0760771974a434fb1731a86717d3fc, type: 2}
+  nodeTrim: {fileID: 2100000, guid: 96029e8db9da92c4380ed2cdd8d589b6, type: 2}
+  statusLight: {fileID: 2100000, guid: 3667e60b3051f134792f478de9513389, type: 2}
+  podBody: {fileID: 2100000, guid: a4763afb2f2588e4da9349272371f125, type: 2}
+  podLid: {fileID: 2100000, guid: de7847a7f80552e46bdc7af792541c48, type: 2}
+  ground: {fileID: 2100000, guid: c9fb9c2e949e2824da8e4f8297a9739c, type: 2}
+  connection: {fileID: 2100000, guid: 57fee22d85a2f2745ba73d7a7cd8a5b8, type: 2}
+  font: {fileID: 11400000, guid: 8f586378b4e144a9851e7b34d9b748ee, type: 2}
+  overlayLabelMaterial: {fileID: 2100000, guid: c6364eb7ef4af10459c7dbb9df034430, type: 2}
