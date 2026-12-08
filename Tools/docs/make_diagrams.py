@@ -1,6 +1,6 @@
-"""Generates the README diagrams (docs/images/*.png).
+"""Generates the README diagrams (docs/images/*.webp).
 
-    pip install playwright pillow   (pillow is optional, it only shrinks the PNGs)
+    pip install playwright pillow   (pillow is optional, it turns the PNGs into small WebP files)
     python -m playwright install chromium
     python Tools/docs/make_diagrams.py
 
@@ -347,13 +347,18 @@ def html(svg):
 
 
 def shrink(path):
-    """Palette-quantise the PNG (the grain makes full-colour files ~8 MB). Optional: needs Pillow."""
+    """Resize to 1600 px wide and save as WebP next to the PNG (~60 KB instead of ~3 MB), then drop the PNG.
+    Without Pillow the full-size PNG is kept."""
     try:
         from PIL import Image
     except ImportError:
-        return
+        return path
     im = Image.open(path).convert("RGB")
-    im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(path, optimize=True)
+    im = im.resize((1600, round(im.height * 1600 / im.width)), Image.LANCZOS)
+    out = path.with_suffix(".webp")
+    im.save(out, quality=85, method=6)
+    path.unlink()
+    return out
 
 
 def main():
@@ -363,7 +368,7 @@ def main():
     if all((OUT / f).exists() for f in ("view-cluster.png", "view-nodes.png", "view-pods.png")):
         jobs.append(("card-views.png", cards_to_views))
     else:
-        print("skipped cards-to-views.png (screenshots missing in docs/images)")
+        print("skipped card-views (screenshots missing in docs/images)")
 
     with sync_playwright() as pw, tempfile.TemporaryDirectory() as tmp:
         browser = pw.chromium.launch(args=["--allow-file-access-from-files"])
@@ -377,8 +382,7 @@ def main():
             page.wait_for_timeout(200)
             page.screenshot(path=str(OUT / name), clip={"x": 0, "y": 0, "width": s.w, "height": s.h})
             page.close()
-            shrink(OUT / name)
-            print("wrote", OUT / name)
+            print("wrote", shrink(OUT / name))
         browser.close()
 
 
