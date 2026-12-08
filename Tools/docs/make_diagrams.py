@@ -1,344 +1,386 @@
-"""Generates the README diagrams (docs/images/*.png) with Pillow.
+"""Generates the README diagrams (docs/images/*.png).
 
+    pip install playwright pillow   (pillow is optional, it only shrinks the PNGs)
+    python -m playwright install chromium
     python Tools/docs/make_diagrams.py
 
-Diagrams: system overview, module architecture, update cycle (sequence), AR card pipeline,
-and a "card -> view" figure built from the card images and app screenshots in docs/images.
-Requires only Pillow (pip install pillow).
+Each diagram is written as SVG (dark background, Poppins, blue key boxes, dashed blue links,
+white notes) and rendered to PNG at 2x with headless Chromium. Poppins ships in Tools/docs/fonts,
+so the output looks the same on every machine.
+
+Diagrams: system overview, module architecture, AR card pipeline,
+and the "card -> view" figure built from the card images and app screenshots in docs/images.
 """
 import os
-from PIL import Image, ImageDraw, ImageFont
+import struct
+import tempfile
+from pathlib import Path
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-OUT = os.path.join(ROOT, "docs", "images")
-S = 2  # supersampling: drawn at 2x for crisp text, GitHub scales it down
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "docs" / "images"
+FONTS = Path(__file__).resolve().parent / "fonts"
+SCALE = 2
 
-# ------------------------------------------------------------------ theme
-BG = "#0b1220"
-PANEL = "#111a2b"
-TEXT = "#e5e7eb"
-MUTED = "#94a3b8"
-BLUE = "#3b82f6"     # app / Unity
-GREEN = "#34d399"    # Kubernetes, healthy
-AMBER = "#f59e0b"    # backend / network
-PURPLE = "#a78bfa"   # AR
-PINK = "#f472b6"     # audio
-GREY = "#64748b"
+BLUE = "#1a5ef2"
+LINK = "#4f86f5"
 
-
-def _font(names, size):
-    for n in names:
-        for d in ("C:/Windows/Fonts", "/usr/share/fonts/truetype/dejavu", os.path.join(ROOT, "Assets", "TextMesh Pro", "Fonts")):
-            p = os.path.join(d, n)
-            if os.path.exists(p):
-                return ImageFont.truetype(p, size * S)
-    return ImageFont.load_default()
-
-
-def F(size):
-    return _font(["segoeui.ttf", "DejaVuSans.ttf", "LiberationSans.ttf"], size)
-
-
-def FB(size):
-    return _font(["segoeuib.ttf", "DejaVuSans-Bold.ttf", "LiberationSans.ttf"], size)
+CSS = """
+text{font-family:'Poppins',sans-serif}
+.title{font-weight:700;font-size:44px;letter-spacing:3px;fill:#1f5ef0}
+.subtitle{font-weight:500;font-size:17px;letter-spacing:4.6px;fill:#f2f2f7}
+.section{font-weight:700;font-size:14.5px;letter-spacing:2.6px;fill:#1f5ef0}
+.note{font-weight:400;font-size:12.5px;letter-spacing:0.6px;fill:#a3a6b6}
+.nodelabel{font-weight:700;font-size:14px;letter-spacing:2.6px;fill:#9fb0d2}
+.kt{font-weight:700;fill:#f0f1f6;text-anchor:middle}
+.pt{font-weight:700;fill:#d6d8e2;text-anchor:middle}
+.sub{font-weight:400;font-size:12.5px;letter-spacing:0.5px;fill:#a3a6b6;text-anchor:middle}
+.gap{font-weight:500;font-size:12px;letter-spacing:1px;fill:#4f86f5;text-anchor:middle}
+.ann{font-weight:400;font-size:17px;fill:#e9e9f1}
+.cap{font-weight:400;font-size:12.5px;letter-spacing:0.5px;fill:#8d91a3}
+.msg{font-weight:400;font-size:14px;fill:#e9e9f1;text-anchor:middle;paint-order:stroke;stroke:#13141f;stroke-width:7px;stroke-linejoin:round}
+.ret{font-weight:400;font-size:14px;fill:#a3a6b6;text-anchor:middle;paint-order:stroke;stroke:#13141f;stroke-width:7px;stroke-linejoin:round}
+.frame{font-weight:700;font-size:12.5px;letter-spacing:2px;fill:#f2f2f7}
+"""
 
 
-def mono(size):
-    return _font(["consola.ttf", "DejaVuSansMono.ttf", "LiberationSans.ttf"], size)
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def mix(c, bg=BG, a=0.16):
-    """Blend colour c over bg with alpha a (for tinted fills)."""
-    c = c.lstrip("#"); b = bg.lstrip("#")
-    rgb = [int(int(c[i:i + 2], 16) * a + int(b[i:i + 2], 16) * (1 - a)) for i in (0, 2, 4)]
-    return "#%02x%02x%02x" % tuple(rgb)
-
-
-class Canvas:
-    def __init__(self, w, h, title=None, subtitle=None):
+class Svg:
+    def __init__(self, w, h, subtitle):
         self.w, self.h = w, h
-        self.img = Image.new("RGB", (w * S, h * S), BG)
-        self.d = ImageDraw.Draw(self.img)
-        if title:
-            self.text(40, 28, title, FB(26), TEXT)
-        if subtitle:
-            self.text(40, 66, subtitle, F(15), MUTED)
+        self.o = []
+        self.subtitle = subtitle
 
-    # all coordinates are in 1x units
-    def text(self, x, y, s, font, fill, anchor="la"):
-        self.d.text((x * S, y * S), s, font=font, fill=fill, anchor=anchor)
+    def add(self, s):
+        self.o.append(s)
 
-    def text_w(self, s, font):
-        return self.d.textlength(s, font=font) / S
+    # ---------------------------------------------------------------- shapes
+    def box(self, x, y, w, h, title, sub=(), key=False, size=16, caps=True):
+        """key=True: blue key component. Otherwise a plain grey-outlined box."""
+        if key:
+            self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="11" fill="#0f1d30" stroke="{BLUE}" stroke-width="3"/>')
+        else:
+            self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="11" fill="none" stroke="#cdd0da" stroke-width="2"/>')
+        sub = [sub] if isinstance(sub, str) else list(sub)
+        n = len(sub)
+        cy = y + h / 2 - n * 10 + 6
+        t = title.upper() if caps else title
+        ls = "2px" if caps else "0.4px"
+        cls = "kt" if key else "pt"
+        self.add(f'<text class="{cls}" x="{x + w / 2}" y="{cy}" style="font-size:{size}px;letter-spacing:{ls}">{esc(t)}</text>')
+        for i, s in enumerate(sub):
+            self.add(f'<text class="sub" x="{x + w / 2}" y="{cy + 25 + i * 19}">{esc(s)}</text>')
 
-    def rect(self, x, y, w, h, fill, outline=None, width=2, r=14):
-        self.d.rounded_rectangle([x * S, y * S, (x + w) * S, (y + h) * S], r * S, fill=fill,
-                                 outline=outline, width=width * S if outline else 0)
+    def outer(self, x, y, w, h, title, sub=(), size=18):
+        """White-outlined box for things outside the system (like kubectl)."""
+        self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="14" fill="none" stroke="#f2f2f7" stroke-width="3"/>')
+        sub = [sub] if isinstance(sub, str) else list(sub)
+        cy = y + h / 2 - len(sub) * 10 + 6
+        self.add(f'<text class="kt" x="{x + w / 2}" y="{cy}" style="font-size:{size}px;letter-spacing:2px">{esc(title.upper())}</text>')
+        for i, s in enumerate(sub):
+            self.add(f'<text class="sub" x="{x + w / 2}" y="{cy + 26 + i * 19}">{esc(s)}</text>')
 
-    def box(self, x, y, w, h, title, sub=None, color=BLUE, tsize=17):
-        """Component box: tinted fill, coloured border, bold title and muted subtitle lines."""
-        self.rect(x, y, w, h, mix(color, PANEL, 0.18), color, 2, 12)
-        lines = sub.split("\n") if sub else []
-        total = tsize + 6 + len(lines) * 19
-        ty = y + (h - total) / 2
-        self.text(x + w / 2, ty, title, FB(tsize), TEXT, "ma")
-        for i, ln in enumerate(lines):
-            self.text(x + w / 2, ty + tsize + 8 + i * 19, ln, F(13), MUTED, "ma")
-        return (x, y, w, h)
+    def node(self, x, y, w, h, label):
+        """Grey container with a small caps label (a node, a module)."""
+        self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="14" fill="#16151f" fill-opacity="0.35" stroke="#626a80" stroke-width="2"/>')
+        self.add(f'<text class="nodelabel" x="{x + 22}" y="{y + 34}">{esc(label.upper())}</text>')
 
-    def group(self, x, y, w, h, label, color):
-        """Container with a label tab."""
-        self.rect(x, y, w, h, mix(color, BG, 0.06), mix(color, BG, 0.55), 2, 18)
-        tw = self.text_w(label, FB(14)) + 24
-        self.rect(x + 18, y - 14, tw, 28, BG, mix(color, BG, 0.55), 2, 14)
-        self.text(x + 18 + tw / 2, y, label, FB(14), color, "mm")
+    def group(self, x, y, w, h, label, note=None):
+        """Main white frame with a blue section label above it."""
+        if note:
+            self.add(f'<text class="section" x="{x + 6}" y="{y - 36}">{esc(label.upper())}</text>')
+            self.add(f'<text class="note" x="{x + 6}" y="{y - 16}">{esc(note)}</text>')
+        else:
+            self.add(f'<text class="section" x="{x + 6}" y="{y - 14}">{esc(label.upper())}</text>')
+        self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="16" fill="none" stroke="#f2f2f7" stroke-width="3"/>')
 
-    def line(self, pts, color, width=2, dashed=False):
-        P = [(px * S, py * S) for px, py in pts]
-        if not dashed:
-            self.d.line(P, fill=color, width=width * S, joint="curve")
-            return
-        dash, gap = 9 * S, 7 * S
-        for (x1, y1), (x2, y2) in zip(P, P[1:]):
-            L = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
-            if L == 0:
-                continue
-            ux, uy = (x2 - x1) / L, (y2 - y1) / L
-            t = 0
-            while t < L:
-                e = min(t + dash, L)
-                self.d.line([(x1 + ux * t, y1 + uy * t), (x1 + ux * e, y1 + uy * e)], fill=color, width=width * S)
-                t += dash + gap
+    def section(self, x, y, label):
+        self.add(f'<text class="section" x="{x}" y="{y}">{esc(label.upper())}</text>')
 
-    def arrow(self, pts, color=GREY, label=None, dashed=False, lpos=0.5, loff=(0, -14), width=2):
-        self.line(pts, color, width, dashed)
-        (x1, y1), (x2, y2) = pts[-2], pts[-1]
-        L = max(((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5, 1e-6)
-        ux, uy = (x2 - x1) / L, (y2 - y1) / L
-        size = 11
-        tip = (x2 * S, y2 * S)
-        left = ((x2 - ux * size - uy * size * 0.55) * S, (y2 - uy * size + ux * size * 0.55) * S)
-        right = ((x2 - ux * size + uy * size * 0.55) * S, (y2 - uy * size - ux * size * 0.55) * S)
-        self.d.polygon([tip, left, right], fill=color)
-        if label:
-            # label on the longest segment
-            segs = list(zip(pts, pts[1:]))
-            (ax, ay), (bx, by) = max(segs, key=lambda s: abs(s[1][0] - s[0][0]) + abs(s[1][1] - s[0][1]))
-            lx, ly = ax + (bx - ax) * lpos + loff[0], ay + (by - ay) * lpos + loff[1]
-            f = F(13)
-            tw = self.text_w(label, f)
-            self.rect(lx - tw / 2 - 7, ly - 11, tw + 14, 22, BG, None, 0, 8)
-            self.text(lx, ly, label, f, MUTED, "mm")
+    # ---------------------------------------------------------------- lines
+    def line(self, x1, y1, x2, y2):
+        self.add(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{BLUE}" stroke-width="2"/>')
 
-    def pill(self, x, y, s, color):
-        f = FB(12)
-        tw = self.text_w(s, f)
-        self.rect(x, y, tw + 18, 22, mix(color, BG, 0.25), color, 1, 11)
-        self.text(x + (tw + 18) / 2, y + 11, s, f, color, "mm")
+    def link(self, d, head=True):
+        m = ' marker-end="url(#blueHead)"' if head else ""
+        self.add(f'<path d="{d}" fill="none" stroke="{LINK}" stroke-width="2.2" stroke-dasharray="7 6"{m}/>')
 
-    def save(self, name):
-        os.makedirs(OUT, exist_ok=True)
-        path = os.path.join(OUT, name)
-        self.img.save(path, optimize=True)
-        print("wrote", os.path.relpath(path, ROOT))
+    def solid(self, d, head=True):
+        m = ' marker-end="url(#blueHead)"' if head else ""
+        self.add(f'<path d="{d}" fill="none" stroke="{LINK}" stroke-width="2.2"{m}/>')
 
+    def gap(self, x, y, *lines):
+        for i, s in enumerate(lines):
+            self.add(f'<text class="gap" x="{x}" y="{y + i * 16}">{esc(s.upper())}</text>')
 
-# box helpers: edge midpoints
-def R(b): return (b[0] + b[2], b[1] + b[3] / 2)
-def L(b): return (b[0], b[1] + b[3] / 2)
-def T(b): return (b[0] + b[2] / 2, b[1])
-def B(b): return (b[0] + b[2] / 2, b[1] + b[3])
+    def ann(self, x, y, lines):
+        sp = "".join(f'<tspan x="{x}" y="{y + i * 26}">{esc(s)}</tspan>' for i, s in enumerate(lines))
+        self.add(f'<text class="ann">{sp}</text>')
+
+    def warrow(self, d):
+        self.add(f'<path d="{d}" fill="none" stroke="#f2f2f7" stroke-width="2" marker-end="url(#whiteHead)"/>')
+
+    # ---------------------------------------------------------------- output
+    def svg(self):
+        w, h = self.w, self.h
+        sq = ""
+        bx, by = w - 200, h - 90
+        for dx, dy, op in [(40, 0, .18), (80, 0, .12), (120, 0, .24), (0, 40, .14), (40, 40, .26), (80, 40, .26), (120, 40, .2)]:
+            sq += f'<rect x="{bx + dx}" y="{by + dy}" width="30" height="30" rx="3" fill="#1a3a8a" opacity="{op}"/>'
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="0.15" y2="1">
+  <stop offset="0" stop-color="#1a1619"/><stop offset="0.45" stop-color="#15151f"/><stop offset="1" stop-color="#0a1530"/>
+ </linearGradient>
+ <filter id="grain" x="0" y="0" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/>
+  <feColorMatrix type="saturate" values="0"/>
+  <feComponentTransfer><feFuncA type="table" tableValues="0 0.07"/></feComponentTransfer>
+ </filter>
+ <marker id="blueHead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 z" fill="{LINK}"/></marker>
+ <marker id="greyHead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 z" fill="#8d91a3"/></marker>
+ <marker id="whiteHead" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="16" markerHeight="16" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 z" fill="#f2f2f7"/></marker>
+</defs>
+<rect width="{w}" height="{h}" fill="url(#bg)"/>
+<rect width="{w}" height="{h}" filter="url(#grain)"/>
+<text class="title" x="70" y="87">KUBEAR</text>
+<text class="subtitle" x="70" y="124">{esc(self.subtitle.upper())}</text>
+{chr(10).join(self.o)}
+<g>{sq}</g>
+</svg>"""
 
 
-# ------------------------------------------------------------------ 1. system overview
+# =================================================================== diagrams
+
 def overview():
-    c = Canvas(1600, 640, "System overview",
-               "Read-only data flow from the Kubernetes cluster to the Unity app (the app never talks to Kubernetes directly)")
-    c.group(40, 130, 360, 470, "AWS EC2 host  ·  KVM / libvirt", GREEN)
-    cp = c.box(80, 170, 280, 100, "cp1", "control plane + etcd\nRKE2 Kubernetes", GREEN)
-    w1 = c.box(80, 320, 280, 90, "worker1", "RKE2 agent", GREEN)
-    w2 = c.box(80, 460, 280, 90, "worker2", "RKE2 agent", GREEN)
-    bus = mix(GREEN, BG, 0.6)
-    c.line([(60, L(cp)[1]), (60, L(w2)[1])], bus, 2)
-    for b in (cp, w1, w2):
-        c.line([(60, L(b)[1]), L(b)], bus, 2)
+    s = Svg(1600, 940, "System overview · from the cluster to the AR app")
 
-    c.group(470, 130, 760, 470, "Windows PC", BLUE)
-    tun = c.box(510, 180, 200, 100, "SSH tunnel", "localhost:6443\n-> cp1:6443", AMBER)
-    exp = c.box(770, 180, 210, 100, "Express backend", "GET /api/cluster\nNode.js, read-only", AMBER)
-    app = c.box(770, 380, 420, 150, "K8s AR Explorer", "Unity 6  ·  polls every 5 s\ndifferential updates\n3D views  ·  AR  ·  sound", BLUE, 20)
-    cam = c.box(510, 405, 200, 100, "Webcam", "+ 3 printed cards", PURPLE)
+    # AWS host with the three VMs
+    s.group(60, 210, 380, 530, "AWS EC2 host", "KVM / libvirt · 3 RKE2 VMs")
+    s.node(80, 240, 340, 150, "cp1")
+    s.box(100, 292, 300, 78, "RKE2 server", ["control plane + etcd · :6443"], key=True)
+    s.node(80, 410, 340, 150, "worker1")
+    s.box(100, 462, 300, 78, "RKE2 agent", ["kubelet + containerd"])
+    s.node(80, 580, 340, 140, "worker2")
+    s.box(100, 628, 300, 74, "RKE2 agent", ["kubelet + containerd"])
 
-    c.arrow([R(cp), (440, cp[1] + 50), (440, 230), L(tun)], GREEN, "Kubernetes API", lpos=0.5, loff=(0, -14))
-    c.arrow([R(tun), L(exp)], AMBER, "kubeconfig")
-    c.arrow([B(exp), (B(exp)[0], app[1])], AMBER, "JSON  {nodes, pods}", loff=(80, 0))
-    c.arrow([R(cam), (app[0], cam[1] + 50)], PURPLE, "frames")
+    # Windows PC
+    s.group(530, 210, 660, 530, "Windows PC", "everything below runs locally")
+    s.box(560, 262, 230, 92, "SSH tunnel", ["localhost:6443 -> cp1:6443"])
+    s.box(900, 262, 260, 92, "Express backend", ["GET /api/cluster · read-only"])
+    s.box(560, 500, 170, 110, "Webcam", ["+ 3 printed cards"])
+    s.box(800, 480, 360, 150, "K8s AR Explorer", ["Unity 6 · polls every 5 s", "differential updates"], key=True, size=19)
 
-    c.group(1290, 130, 270, 470, "Output", PINK)
-    o1 = c.box(1320, 180, 210, 90, "3D desktop view", "overview / nodes / pods", BLUE)
-    o2 = c.box(1320, 320, 210, 90, "AR overlay", "cluster on the card", PURPLE)
-    o3 = c.box(1320, 460, 210, 90, "Sound effects", "events + interactions", PINK)
-    ax = app[0] + app[2]
-    for o, col in ((o1, BLUE), (o2, PURPLE), (o3, PINK)):
-        c.arrow([(ax, app[1] + app[3] / 2), (1260, app[1] + app[3] / 2), (1260, L(o)[1]), L(o)], col)
-    c.pill(1010, 215, "read-only", AMBER)
-    c.save("overview.png")
+    s.gap(485, 262, "Kubernetes", "API")
+    s.link("M400,331 L475,331 L475,308 L557,308")
+    s.gap(845, 294, "kubeconfig")
+    s.link("M790,308 L897,308")
+    s.gap(1105, 412, "JSON")
+    s.gap(1105, 428, "nodes + pods")
+    s.link("M1030,354 L1030,477")
+    s.gap(765, 538, "frames")
+    s.link("M730,555 L797,555")
+
+    # outputs
+    s.section(1266, 410, "Output")
+    for i, (t, sub) in enumerate([("3D desktop view", "overview / nodes / pods"),
+                                  ("AR overlay", "cluster on the card"),
+                                  ("Sound effects", "events + interactions")]):
+        y = 428 + i * 104
+        s.box(1260, y, 280, 80, t, [sub])
+        s.link(f"M1160,555 L1210,555 L1210,{y + 40} L1257,{y + 40}")
+
+    # notes
+    s.ann(1260, 240, ["The app never talks to Kubernetes.", "It only reads JSON from a read-only", "backend, through an SSH tunnel."])
+    s.warrow("M1250,320 Q1200,340 1166,326")
+    s.ann(60, 800, ["Three RKE2 VMs on one EC2 host. They don't autostart;", "Tools/start-all.ps1 boots them, opens the tunnel and the backend."])
+    return s
 
 
-# ------------------------------------------------------------------ 2. architecture
 def architecture():
-    c = Canvas(1600, 1010, "Module architecture",
-               "Assets/Scripts  ·  solid arrows = calls / data, dashed = events feeding the sound system")
-    c.group(40, 130, 440, 640, "Data  (Models · API · Managers)", AMBER)
-    api = c.box(80, 170, 360, 100, "ClusterApi", "UnityWebRequest, timeout,\nerrors reported, never thrown", AMBER)
-    cm = c.box(80, 320, 360, 100, "ClusterManager", "polls every 5 s  ·  -apiUrl\nevents: ClusterChanged, SyncStatus", AMBER)
-    sy = c.box(80, 470, 360, 100, "ClusterSync / ClusterDiff", "UID-based diff, keeps the\nlast valid state on errors", AMBER)
-    md = c.box(80, 620, 360, 100, "Models", "ClusterData (JSON)\nHealthState, StatusMapper", AMBER)
-    c.arrow([B(api), T(cm)], AMBER)
-    c.arrow([B(cm), T(sy)], AMBER)
-    c.arrow([B(sy), T(md)], AMBER)
+    s = Svg(1600, 1150, "Module architecture · Assets/Scripts")
+    cols = [(80, "Data · Models, API, Managers"), (590, "Visualisation"), (1100, "AR module")]
+    rows = [255, 365, 475, 585]
+    W, H = 380, 84
+    top, bottom = 200, 700
+    for x, label in cols:
+        s.node(x, top, 420, bottom - top, label)
 
-    c.group(580, 130, 440, 640, "Visualisation", BLUE)
-    vm = c.box(620, 170, 360, 100, "VisualizationManager", "input (1/2/3, Tab, mouse)\nview modes, card -> view", BLUE)
-    cr = c.box(620, 320, 360, 100, "ClusterRenderer", "applies diffs, layout,\noverview / nodes / pods", BLUE)
-    rr = c.box(620, 470, 360, 100, "Node / Pod / Connection", "racks, containers, Bezier lines\nanimations, status colours", BLUE)
-    hd = c.box(620, 620, 170, 100, "HudOverlay", "status, log, help", BLUE, 15)
-    rg = c.box(810, 620, 170, 100, "CameraRig", "orbit, zoom", BLUE, 15)
-    c.arrow([B(vm), T(cr)], BLUE)
-    c.arrow([B(cr), T(rr)], BLUE)
-    c.arrow([(vm[0] + 25, vm[1] + vm[3]), (vm[0] + 25, 300), (600, 300), (600, 670), L(hd)], BLUE)
-    c.arrow([(vm[0] + vm[2] - 25, vm[1] + vm[3]), (vm[0] + vm[2] - 25, 300), (1000, 300), (1000, 670), R(rg)], BLUE)
+    # data column
+    x = 100
+    s.box(x, rows[0], W, H, "ClusterApi", ["UnityWebRequest, timeout", "errors reported, never thrown"], caps=False)
+    s.box(x, rows[1], W, H, "ClusterManager", ["polls every 5 s · -apiUrl", "events: ClusterChanged, SyncStatus"], key=True, caps=False)
+    s.box(x, rows[2], W, H, "ClusterSync / ClusterDiff", ["UID-based diff, keeps the", "last valid state on errors"], caps=False)
+    s.box(x, rows[3], W, H, "Models", ["ClusterData (JSON)", "HealthState, StatusMapper"], caps=False)
+    for r in rows[:-1]:
+        s.line(x + W / 2, r + H, x + W / 2, r + H + 26)
 
-    c.group(1120, 130, 440, 640, "AR module", PURPLE)
-    ar = c.box(1160, 170, 360, 100, "ARModeController", "webcam background,\nanchors the scene on the card", PURPLE)
-    wc = c.box(1160, 320, 360, 100, "WebcamManager", "device selection (C), frames", PURPLE)
-    tr = c.box(1160, 470, 360, 100, "ImageTracker", "pose from homography\ncard confirm / lost timeout", PURPLE)
-    cd = c.box(1160, 620, 360, 100, "CardDetector + Homography", "pure C#, ~4 ms per frame\nevent: CardChanged", PURPLE)
-    c.arrow([B(ar), T(wc)], PURPLE)
-    c.arrow([B(wc), T(tr)], PURPLE)
-    c.arrow([B(tr), T(cd)], PURPLE)
+    # visualisation column
+    x = 610
+    s.box(x, rows[0], 185, H, "HudOverlay", ["status, log, help"], caps=False)
+    s.box(x + 195, rows[0], 185, H, "CameraRig", ["orbit, zoom"], caps=False)
+    s.box(x, rows[1], W, H, "VisualizationManager", ["input (1/2/3, Tab, mouse)", "view modes, card -> view"], key=True, caps=False)
+    s.box(x, rows[2], W, H, "ClusterRenderer", ["applies diffs, layout", "overview / nodes / pods"], key=True, caps=False)
+    s.box(x, rows[3], W, H, "Node / Pod / Connection", ["racks, containers, Bezier lines", "animations, status colours"], caps=False)
+    s.line(x + 92, rows[0] + H, x + 92, rows[1])
+    s.line(x + 287, rows[0] + H, x + 287, rows[1])
+    for r in rows[1:-1]:
+        s.line(x + W / 2, r + H, x + W / 2, r + H + 26)
 
-    c.arrow([R(cm), (510, R(cm)[1]), (510, R(vm)[1] + 15), (vm[0], R(vm)[1] + 15)], AMBER, "ClusterChanged", lpos=0.5, loff=(0, 0))
-    c.arrow([L(tr), (1050, L(tr)[1]), (1050, R(vm)[1] + 15), (vm[0] + vm[2], R(vm)[1] + 15)], PURPLE, "CardChanged", lpos=0.22, loff=(0, 0))
-    c.arrow([L(ar), (1085, L(ar)[1]), (1085, R(cr)[1]), R(cr)], PURPLE, "pose", lpos=0.62, loff=(0, 0))
+    # AR column
+    x = 1120
+    s.box(x, rows[0], W, H, "WebcamManager", ["device selection (C), frames"], caps=False)
+    s.box(x, rows[1], W, H, "ImageTracker", ["smooths detections over time", "event: CardChanged"], key=True, caps=False)
+    s.box(x, rows[2], W, H, "CardDetector + Homography", ["pure C#, ~4 ms per frame", "card id + pose"], caps=False)
+    s.box(x, rows[3], W, H, "ARModeController", ["webcam background", "anchors the scene on the card"], caps=False)
+    for r in rows[:2]:
+        s.line(x + W / 2, r + H, x + W / 2, r + H + 26)
 
-    c.group(40, 840, 1520, 140, "Audio", PINK)
-    sm = c.box(420, 870, 300, 90, "SoundManager", "self-creating, M = mute", PINK)
-    sr = c.box(800, 870, 300, 90, "SoundRules", "event -> sound, priorities", PINK)
-    sf = c.box(1180, 870, 300, 90, "SfxSynth", "12 procedural sounds", PINK)
-    c.arrow([R(sm), L(sr)], PINK)
-    c.arrow([R(sr), L(sf)], PINK)
-    c.arrow([(260, 770), (260, 810), (470, 810), (470, sm[1])], PINK, dashed=True)
-    c.arrow([(800, 770), (800, 800), (570, 800), (570, sm[1])], PINK, "view / AR / clicks", dashed=True, lpos=0.5, loff=(0, 0))
-    c.arrow([(1340, 770), (1340, 820), (670, 820), (670, sm[1])], PINK, "cluster + card events", dashed=True, lpos=0.25, loff=(0, 0))
-    c.save("architecture.png")
+    # events between modules
+    cy = rows[1] + H / 2
+    s.gap(545, cy - 30, "cluster", "changed")
+    s.link(f"M480,{cy} L607,{cy}")
+    s.gap(1055, cy - 30, "card", "changed")
+    s.link(f"M1120,{cy} L993,{cy}")
+    py = rows[3] + H / 2
+    ry = rows[2] + H / 2
+    s.gap(1055, ry - 14, "pose")
+    s.link(f"M1120,{py} L1055,{py} L1055,{ry} L993,{ry}")
 
+    # audio
+    s.node(80, 790, 1440, 150, "Audio")
+    s.box(220, 836, 380, 84, "SoundManager", ["self-creating, M = mute"], key=True, caps=False)
+    s.box(670, 836, 380, 84, "SoundRules", ["event -> sound, one per update"], caps=False)
+    s.box(1120, 836, 380, 84, "SfxSynth", ["12 procedural sounds"], caps=False)
+    s.line(600, 878, 670, 878)
+    s.line(1050, 878, 1120, 878)
+    for cx in (290, 800, 1310):
+        s.link(f"M{cx},700 L{cx},745 L410,745", head=False)
+    s.link("M410,745 L410,833")
+    s.gap(560, 735, "cluster · view · card events")
 
-# ------------------------------------------------------------------ 3. update cycle (sequence)
-def sequence():
-    c = Canvas(1600, 900, "One update cycle", "Every 5 seconds: poll, diff, apply only what changed")
-    names = [("ClusterManager", BLUE), ("Express backend", AMBER), ("Kubernetes API", GREEN),
-             ("ClusterSync", BLUE), ("ClusterRenderer", BLUE), ("SoundManager", PINK)]
-    xs = [140 + i * 264 for i in range(len(names))]
-    top, bottom = 120, 860
-    for x, (n, col) in zip(xs, names):
-        c.rect(x - 110, top, 220, 50, mix(col, PANEL, 0.2), col, 2, 12)
-        c.text(x, top + 25, n, FB(16), TEXT, "mm")
-        c.line([(x, top + 50), (x, bottom)], mix(GREY, BG, 0.7), 2, dashed=True)
-
-    def frame(y1, y2, label, col=GREY, divider=None, divlabel=None):
-        c.rect(40, y1, 1520, y2 - y1, None, mix(col, BG, 0.6), 2, 10)
-        tw = c.text_w(label, FB(13)) + 20
-        c.rect(40, y1, tw, 24, mix(col, BG, 0.35), None, 0, 8)
-        c.text(50, y1 + 12, label, FB(13), TEXT, "lm")
-        if divider:
-            c.line([(40, divider), (1560, divider)], mix(col, BG, 0.6), 2, dashed=True)
-            c.text(52, divider + 12, divlabel, FB(13), MUTED, "lm")
-
-    def msg(i, j, y, label, col=GREY, ret=False):
-        x1, x2 = xs[i], xs[j]
-        c.arrow([(x1, y), (x2 + (-6 if x2 > x1 else 6), y)], col, dashed=ret)
-        tw = c.text_w(label, F(14))
-        c.rect((x1 + x2) / 2 - tw / 2 - 8, y - 26, tw + 16, 24, BG, None, 0, 6)
-        c.text((x1 + x2) / 2, y - 14, label, F(14), TEXT if not ret else MUTED, "mm")
-
-    frame(200, 840, "loop  every 5 s")
-    msg(0, 1, 250, "GET /api/cluster", AMBER)
-    msg(1, 2, 300, "list nodes + pods", GREEN)
-    msg(2, 1, 350, "node + pod objects", GREEN, ret=True)
-    msg(1, 0, 400, "JSON  {nodes, pods}", AMBER, ret=True)
-    frame(430, 820, "alt  request OK", BLUE, divider=700, divlabel="else  timeout / HTTP error / bad JSON")
-    msg(0, 3, 480, "ApplySuccess(snapshot)", BLUE)
-    msg(3, 0, 530, "diff: added / removed / changed / moved", BLUE, ret=True)
-    msg(0, 4, 580, "ClusterChanged(diff)  ->  spawn, despawn, recolour, relayout", BLUE)
-    msg(0, 5, 640, "ClusterChanged  ->  pop / alarm / chime (one sound per update)", PINK)
-    msg(0, 3, 750, "ApplyFailure(error)  ->  keep the last valid state", BLUE)
-    msg(0, 5, 800, "SyncStatusChanged  ->  offline sound (once)", PINK)
-    c.save("update-cycle.png")
+    s.ann(80, 1010, ["Solid lines: one module uses the next.", "Dashed lines: C# events crossing modules."])
+    return s
 
 
-# ------------------------------------------------------------------ 4. AR pipeline
+
 def ar_pipeline():
-    c = Canvas(1600, 600, "AR card recognition", "Pure C#, no external AR SDK  ·  about 4 ms per 480x270 webcam frame")
-    y1 = 140
+    s = Svg(1600, 900, "AR card recognition · pure C#, about 4 ms per 480x270 frame")
+    W, H = 252, 84
+    xs = [70 + i * (W + 34) for i in range(5)]
+    y1, y2, y3 = 200, 380, 570
     steps = [("Webcam frame", "grey 480x270"), ("Adaptive threshold", "integral image"),
              ("Components", "connected regions"), ("Quad fit", "convex hull + frame band"),
              ("Homography", "unit square -> quad")]
-    boxes = []
-    for i, (t, s) in enumerate(steps):
-        boxes.append(c.box(40 + i * 312, y1, 260, 96, t, s, PURPLE))
-    for a, b in zip(boxes, boxes[1:]):
-        c.arrow([R(a), L(b)], PURPLE)
-    h = boxes[-1]
+    for i, (t, sub) in enumerate(steps):
+        s.box(xs[i], y1, W, H, t, [sub], key=(i == 4), size=15)
+        if i:
+            s.link(f"M{xs[i - 1] + W},{y1 + H / 2} L{xs[i] - 3},{y1 + H / 2}")
 
-    y2 = 320
-    smp = c.box(1288, y2, 260, 96, "Rectified sample", "24 x 24 pixels", PURPLE)
-    ncc = c.box(900, y2, 300, 96, "Template match", "NCC vs 3 cards x 4 rotations", PURPLE)
-    c.arrow([B(h), T(smp)], PURPLE)
-    c.arrow([L(smp), R(ncc)], PURPLE)
-    views = [("Kubernetes card", "cluster overview", GREEN), ("Node card", "nodes view", BLUE), ("Pod card", "pods view", BLUE)]
-    for i, (t, s, col) in enumerate(views):
-        b = c.box(40 + i * 280, 470, 250, 90, t, "-> " + s, col)
-        c.arrow([(ncc[0], ncc[1] + 48), (B(b)[0], ncc[1] + 48), T(b)], col)
-    place = c.box(900, 470, 300, 90, "Place cluster", "positioned + tilted on card", PURPLE)
-    pose = c.box(1288, 470, 260, 90, "Pose", "K^-1 H decomposition", PURPLE)
-    c.arrow([R(h), (1576, R(h)[1]), (1576, R(pose)[1]), R(pose)], PURPLE, dashed=True)
-    c.arrow([L(pose), R(place)], PURPLE)
-    c.save("ar-pipeline.png")
+    hx = xs[4]
+    s.box(hx, y2, W, H, "Rectified sample", ["24 x 24 pixels"], size=15)
+    s.link(f"M{hx + W / 2},{y1 + H} L{hx + W / 2},{y2 - 3}")
+    s.box(xs[3], y2, W, H, "Template match", ["NCC vs 3 cards x 4 rotations"], key=True, size=15)
+    s.link(f"M{hx},{y2 + H / 2} L{xs[3] + W + 3},{y2 + H / 2}")
+
+    # pose branch on the right edge
+    s.box(hx, y3, W, H, "Pose", ["K^-1 H decomposition"], size=15)
+    s.link(f"M{hx + W},{y1 + H / 2} L{hx + W + 40},{y1 + H / 2} L{hx + W + 40},{y3 + H / 2} L{hx + W + 3},{y3 + H / 2}")
+    s.box(xs[3], y3, W, H, "Place cluster", ["positioned + tilted on card"], size=15)
+    s.link(f"M{hx},{y3 + H / 2} L{xs[3] + W + 3},{y3 + H / 2}")
+
+    # card -> view
+    outs = [("Kubernetes card", "cluster overview"), ("Node card", "nodes view"), ("Pod card", "pods view")]
+    bus = y2 + H / 2
+    for i, (t, sub) in enumerate(outs):
+        x = xs[i]
+        s.outer(x, y3, W, H, t, [sub], size=15)
+        s.link(f"M{x + W / 2},{bus} L{x + W / 2},{y3 - 3}")
+    s.link(f"M{xs[3]},{bus} L{xs[0] + W / 2},{bus}", head=False)
+
+    s.ann(70, 730, ["One homography does both jobs: the rectified sample tells which", "card it is, and the same matrix gives the card's 3D pose."])
+    return s
 
 
-# ------------------------------------------------------------------ 5. cards -> views
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return struct.unpack(">II", head[16:24])
+
+
 def cards_to_views():
     rows = [("Card_Cluster.png", "view-cluster.png", "Kubernetes card", "full cluster: racks, pods, connections"),
             ("Card_Node.png", "view-nodes.png", "Node card", "nodes only, with status, CPU, memory, pod count"),
             ("Card_Pod.png", "view-pods.png", "Pod card", "pods only, enlarged, grouped by node")]
-    c = Canvas(1600, 1900, "Three cards, three views",
-               "Show a card to the webcam (Tab) - or press 1 / 2 / 3. Screenshots from the real 3-node RKE2 cluster.")
+    s = Svg(1600, 2080, "Three cards, three views · real 3-node RKE2 cluster")
+    s.ann(70, 180, ["Show a card to the webcam (Tab), or press 1 / 2 / 3."])
+    sw, sh = 1000, 540
     for i, (card, shot, title, sub) in enumerate(rows):
-        y = 130 + i * 590
-        sw, sh = 1000, 540
-        cimg = Image.open(os.path.join(ROOT, "Assets", "Cards", card)).convert("RGB").resize((260 * S, 260 * S), Image.LANCZOS)
+        y = 240 + i * 580
         cy = y + (sh - 300) / 2
-        c.img.paste(cimg, (60 * S, int(cy * S)))
-        c.text(190, cy + 276, title, FB(17), TEXT, "ma")
-        c.arrow([(350, y + sh / 2), (470, y + sh / 2)], BLUE, width=3)
-        simg = Image.open(os.path.join(OUT, shot)).convert("RGB")
-        W, H = simg.size  # centre crop without the HUD panels, same aspect as the frame
+        cpath = (ROOT / "Assets" / "Cards" / card).as_uri()
+        s.add(f'<image x="70" y="{cy}" width="260" height="260" xlink:href="{cpath}"/>')
+        s.add(f'<text class="kt" x="200" y="{cy + 300}" style="font-size:15px;letter-spacing:2px">{title.upper()}</text>')
+        s.link(f"M360,{y + sh / 2} L{500},{y + sh / 2}")
+
+        p = OUT / shot
+        W, H = png_size(p)  # centre crop without the HUD panels, same aspect as the frame
         cw = int(W * 0.66); ch = int(cw * sh / sw)
         x0 = (W - cw) // 2; y0 = min(int(H * 0.25), H - ch)
-        simg = simg.crop((x0, y0, x0 + cw, y0 + ch)).resize((sw * S, sh * S), Image.LANCZOS)
-        c.img.paste(simg, (510 * S, y * S))
-        c.rect(510, y, sw, sh, None, mix(BLUE, BG, 0.6), 2, 6)
-        c.text(1510, y + sh + 10, sub, F(15), MUTED, "ra")
-    c.save("cards-to-views.png")
+        s.add(f'<clipPath id="c{i}"><rect x="530" y="{y}" width="{sw}" height="{sh}" rx="14"/></clipPath>')
+        s.add(f'<g clip-path="url(#c{i})"><svg x="530" y="{y}" width="{sw}" height="{sh}" viewBox="{x0} {y0} {cw} {ch}" preserveAspectRatio="xMidYMid slice">'
+              f'<image x="0" y="0" width="{W}" height="{H}" xlink:href="{p.as_uri()}"/></svg></g>')
+        s.add(f'<rect x="530" y="{y}" width="{sw}" height="{sh}" rx="14" fill="none" stroke="#626a80" stroke-width="2"/>')
+        s.add(f'<text class="cap" x="{530 + sw}" y="{y + sh + 26}" text-anchor="end">{sub}</text>')
+    return s
+
+
+# =================================================================== render
+
+def html(svg):
+    faces = "".join(
+        f"@font-face{{font-family:'Poppins';font-weight:{w};src:url('{(FONTS / f).as_uri()}')}}"
+        for w, f in [(400, "Poppins-Regular.ttf"), (500, "Poppins-Medium.ttf"), (600, "Poppins-Medium.ttf"), (700, "Poppins-Bold.ttf")])
+    return f"<!DOCTYPE html><html><head><meta charset='utf-8'><style>{faces}html,body{{margin:0;background:#0b152f}}svg{{display:block}}{CSS}</style></head><body>{svg}</body></html>"
+
+
+def shrink(path):
+    """Palette-quantise the PNG (the grain makes full-colour files ~8 MB). Optional: needs Pillow."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    im = Image.open(path).convert("RGB")
+    im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).save(path, optimize=True)
+
+
+def main():
+    from playwright.sync_api import sync_playwright
+    jobs = [("overview.png", overview), ("architecture.png", architecture),
+            ("ar-pipeline.png", ar_pipeline)]
+    if all((OUT / f).exists() for f in ("view-cluster.png", "view-nodes.png", "view-pods.png")):
+        jobs.append(("cards-to-views.png", cards_to_views))
+    else:
+        print("skipped cards-to-views.png (screenshots missing in docs/images)")
+
+    with sync_playwright() as pw, tempfile.TemporaryDirectory() as tmp:
+        browser = pw.chromium.launch(args=["--allow-file-access-from-files"])
+        for name, fn in jobs:
+            s = fn()
+            page_path = Path(tmp) / (name + ".html")
+            page_path.write_text(html(s.svg()), encoding="utf-8")
+            page = browser.new_page(viewport={"width": s.w, "height": s.h}, device_scale_factor=SCALE)
+            page.goto(page_path.as_uri())
+            page.evaluate("document.fonts.ready")
+            page.wait_for_timeout(200)
+            page.screenshot(path=str(OUT / name), clip={"x": 0, "y": 0, "width": s.w, "height": s.h})
+            page.close()
+            shrink(OUT / name)
+            print("wrote", OUT / name)
+        browser.close()
 
 
 if __name__ == "__main__":
-    overview()
-    architecture()
-    sequence()
-    ar_pipeline()
-    if all(os.path.exists(os.path.join(OUT, f)) for f in ("view-cluster.png", "view-nodes.png", "view-pods.png")):
-        cards_to_views()
-    else:
-        print("skipped cards-to-views.png (screenshots missing in docs/images)")
+    main()
