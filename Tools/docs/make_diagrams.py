@@ -358,10 +358,10 @@ def shrink(path):
 
 def main():
     from playwright.sync_api import sync_playwright
-    jobs = [("overview.png", overview), ("architecture.png", architecture),
-            ("ar-pipeline.png", ar_pipeline)]
+    jobs = [("system-overview.png", overview), ("module-architecture.png", architecture),
+            ("ar-card-pipeline.png", ar_pipeline)]
     if all((OUT / f).exists() for f in ("view-cluster.png", "view-nodes.png", "view-pods.png")):
-        jobs.append(("cards-to-views.png", cards_to_views))
+        jobs.append(("card-views.png", cards_to_views))
     else:
         print("skipped cards-to-views.png (screenshots missing in docs/images)")
 
